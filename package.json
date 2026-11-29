@@ -1,0 +1,27 @@
+{
+  "name": "sol-sniper-pro",
+  "version": "1.0.0",
+  "description": "SolSniper Pro - Solana memecoin launch sniper. Auto-enter at token launch, secure minimum profit, trail the rest to the moon.",
+  "type": "module",
+  "main": "sniper.mjs",
+  "bin": {
+    "sol-sniper": "./sniper.mjs"
+  },
+  "scripts": {
+    "start": "node sniper.mjs run",
+    "paper": "node sniper.mjs run",
+    "live": "node sniper.mjs run --live",
+    "status": "node sniper.mjs status",
+    "report": "node sniper.mjs report",
+    "manual": "node sniper.mjs snipe",
+    "selftest": "node scripts/selftest.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@solana/web3.js": "^1.95.3",
+    "bs58": "^6.0.0",
+    "ws": "^8.18.0"
+  }
+}
