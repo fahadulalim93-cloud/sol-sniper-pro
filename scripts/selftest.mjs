@@ -61,7 +61,7 @@ try {
       } catch {}
     });
     ws.on('error', () => { if (!done) resolve(null); });
-    setTimeout(() => { if (!done) { try { ws.close(); } catch {}; resolve(null); } }, 15000);
+    setTimeout(() => { if (!done) { try { ws.close(); } catch {}; resolve(null); } }, 60000);
   });
   if (gotLaunch) {
     t('PumpPortal launch feed', true, `saw launch: ${gotLaunch.symbol || gotLaunch.name} (${gotLaunch.mint.slice(0, 10)}..)`);
