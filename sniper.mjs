@@ -10,6 +10,32 @@ import { startRaydiumListener } from './src/listeners/raydium.mjs';
 import { loadWallet, getSolBalance } from './src/chain/solana.mjs';
 import { getSolUsd } from './src/trade/quotes.mjs';
 import { trendingTokens } from './src/analytics/gmgn.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+
+// --- single-instance lock (two concurrent instances would race data/store.json) ---
+const LOCKFILE = path.join(config.dataDir, 'sniper.lock');
+function acquireLock() {
+  try {
+    fs.mkdirSync(config.dataDir, { recursive: true });
+    if (fs.existsSync(LOCKFILE)) {
+      const pid = Number(fs.readFileSync(LOCKFILE, 'utf8'));
+      if (pid && Number.isInteger(pid)) {
+        let alive = false;
+        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+        if (alive) {
+          log.error(`another SolSniper instance is running (pid ${pid}). Stop it first (pm2 stop / kill ${pid}).`);
+          process.exit(1);
+        }
+      }
+    }
+    fs.writeFileSync(LOCKFILE, String(process.pid));
+    return () => { try { fs.unlinkSync(LOCKFILE); } catch {} };
+  } catch (e) {
+    log.warn(`[lock] ${e.message}`);
+    return () => {};
+  }
+}
 
 const BANNER = `
   ____        _ _____   ____ _   _   _   _____ ____  
@@ -34,6 +60,11 @@ function printBanner() {
 
 async function cmdRun() {
   printBanner();
+  const releaseLock = acquireLock();
+  process.on('exit', releaseLock);
+  process.on('SIGINT', () => { releaseLock(); process.exit(0); });
+  process.on('SIGTERM', () => { releaseLock(); process.exit(0); });
+
 
   if (!config.paperMode && !config.privateKey) {
     log.error('LIVE mode selected but PRIVATE_KEY is not set in .env.');

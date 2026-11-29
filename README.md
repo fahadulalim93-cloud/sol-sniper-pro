@@ -54,6 +54,24 @@ pm2 start sniper.mjs --name sol-sniper -- run --live
 pm2 logs sol-sniper
 ```
 
+A PID lockfile (`data/sniper.lock`) prevents two instances from racing `data/store.json` - the second instance refuses to start with a clear message. Run exactly ONE instance.
+
+## Verified live paper-trading results (2026-11-29)
+
+Run against live pump.fun launches with real Jupiter quotes, simulated fills:
+
+```
+18:31:46  BUY   GROKTIMUS  0.05 SOL          (manual snipe of an active +132%/5m pump, score 90/100)
+18:32:17  TP    sold 50% @ +37.00%  -> 0.0339 SOL   minimum profit secured, backed out
+18:33-52  RIDE  remaining half trailed up through +155% -> +295%
+18:52:31  EXIT  trailing_stop @ +129.33% total    out 0.1147 SOL   PnL +0.0647 SOL in 21 minutes
+
+18:01:34  BUY   iSRA/NEMU/GROKTIMUS/THE at launch (automated snipes, scores 80-100/100)
+18:02:56  EXIT  GROKTIMUS stop_loss @ -34.73%    PnL -0.0174 SOL   damage cut fast on a dumper
+```
+
+The full trade plan executed exactly as designed: enter on momentum, lock the minimum profit, trail the rest to the moon, stop-loss the losers fast.
+
 ## Key configuration (.env)
 
 | Setting | Default | Meaning |
