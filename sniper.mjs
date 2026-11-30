@@ -110,16 +110,23 @@ async function cmdStatus() {
   const ps = store.openPositions();
   const s = store.state.stats;
   const solUsd = await getSolUsd();
+  const { decide, momentumOver } = await import('./src/engine/brain.mjs');
+  const now = Date.now();
   log.plain(`Open positions: ${ps.length} | kills today allowed: ${!store.killSwitchTripped()}`);
   for (const p of ps) {
     const priceInfo = await import('./src/trade/quotes.mjs').then(m => m.tokenPriceInSol(p.mint, BigInt(Math.floor(p.tokensRaw))));
-    const ev = priceInfo ? evaluate(p, priceInfo.priceSolPerRaw) : null;
+    if (!priceInfo) { log.plain(`  ${p.symbol || '?'} ${p.mint} | no price data`); continue; }
+    const d = decide({ ...p, history: p.history || [] }, priceInfo.priceSolPerRaw, now);
+    const cuts = (p.plan?.tpSteps || []).map((st, i) => `${st.at}%:${p.tpDone?.[i] ? 'DONE' : 'pending'}`).join(' ');
     log.plain(
       `  ${p.symbol || '?'} ${p.mint}` +
-      ` | invested ${p.investedSol} SOL | realized ${p.realizedSol.toFixed(4)} SOL | remaining ${p.tokensRaw}` +
-      (ev ? ` | now ${fmtPct(ev.changePct)} | peak-based trail ${p.trailingArmed ? 'armed' : 'off'}` : ' | no price') +
-      ` | ${p.paper ? 'PAPER' : 'LIVE'} | ${Math.round((Date.now() - p.enteredAt) / 60000)}m held`
+      ` | sniped ${new Date(p.snipeTime || p.enteredAt).toISOString().slice(11, 19)} | invested ${p.investedSol} SOL | banked ${p.realizedSol.toFixed(4)} SOL` +
+      ` | now ${fmtPct(d.profitPct)} | peak +${((d.peak / p.entryPriceSol - 1) * 100).toFixed(0)}%` +
+      ` | 1m ${d.momentum1m === null ? '-' : fmtPct(d.momentum1m)} 5m ${d.momentum5m === null ? '-' : fmtPct(d.momentum5m)}` +
+      ` | plan ${p.plan?.mode || 'legacy'} cuts[${cuts}]` +
+      ` | ${p.paper ? 'PAPER' : 'LIVE'} | ${Math.round((now - (p.snipeTime || p.enteredAt)) / 60000)}m held`
     );
+    for (const n of d.notes.slice(0, 2)) log.plain(`      brain: ${n}`);
   }
   log.plain(`Totals: ${s.wins}W/${s.losses}L | realized ${s.realizedPnlSol.toFixed(4)} SOL (~$${(s.realizedPnlSol * solUsd).toFixed(2)})`);
 }
@@ -144,6 +151,8 @@ async function cmdSnipe() {
   const amt = args[2] ? Number(args[2]) : undefined;
   if (!mint) { log.error('usage: node sniper.mjs snipe <mint> [solAmount]'); process.exit(1); }
   printBanner();
+  const releaseLock = acquireLock();
+  process.on('exit', releaseLock);
   await manualSnipe(mint, amt);
   startMonitor();
 }

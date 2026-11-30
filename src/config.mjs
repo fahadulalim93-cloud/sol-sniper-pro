@@ -38,12 +38,22 @@ export const config = {
   maxDailyLossSol: num(process.env.MAX_DAILY_LOSS_SOL, 0.5),
   maxPriceImpactPct: num(process.env.MAX_PRICE_IMPACT_PCT, 10),
 
-  // -- exit engine ("take minimum profit and back out, ride the rest to the moon") --
+  // -- exit engine (legacy static rules; used when BRAIN_MODE=false) --
   profitTargetPercent: num(process.env.PROFIT_TARGET_PERCENT, 30),
   tpSellPercent: num(process.env.TP_SELL_PERCENT, 50),
   trailingStopPercent: num(process.env.TRAILING_STOP_PERCENT, 25),
-  stopLossPercent: num(process.env.STOP_LOSS_PERCENT, 30),
   breakevenTriggerPercent: num(process.env.BREAKEVEN_TRIGGER_PERCENT, 15),
+  stopLossPercent: num(process.env.STOP_LOSS_PERCENT, 30),
+
+  // -- AI brain (adaptive exit engine; BRAIN_MODE=true default) --
+  brainMode: bool(process.env.BRAIN_MODE, true),
+  trailTightPct: num(process.env.BRAIN_TRAIL_TIGHT_PCT, 15),
+  trailBasePct: num(process.env.BRAIN_TRAIL_BASE_PCT, 25),
+  trailWidePct: num(process.env.BRAIN_TRAIL_WIDE_PCT, 35),
+  stallSec: num(process.env.BRAIN_STALL_SEC, 90),
+  stallMinProfitPct: num(process.env.BRAIN_STALL_MIN_PROFIT_PCT, 15),
+  flipDropPct: num(process.env.BRAIN_FLIP_DROP_PCT, 8),
+  flashDumpPct: num(process.env.BRAIN_FLASH_DUMP_PCT, 12),
   maxHoldMinutes: num(process.env.MAX_HOLD_MINUTES, 180),
   monitorIntervalSec: num(process.env.MONITOR_INTERVAL_SEC, 5),
 
@@ -86,12 +96,14 @@ export function deriveWs(httpUrl) {
 
 export function modeSummary() {
   const c = config;
+  const brain = c.brainMode
+    ? `exit brain     : AI BRAIN - adaptive profit ladder, defers cuts on vertical pumps, ratchet locks, stall/flip/flash-dump exits, trail 15/25/35% by momentum`
+    : `exit engine    : static TP +${c.profitTargetPercent}% sell ${c.tpSellPercent}%, trail -25%, SL -${c.stopLossPercent}%`;
   return [
     `mode            : ${c.paperMode ? 'PAPER (simulated money - no real buys)' : 'LIVE TRADING (real SOL at risk)'}`,
     `buy size        : ${c.buyAmountSol} SOL  |  max open positions: ${c.maxConcurrentPositions}`,
-    `profit target   : +${c.profitTargetPercent}% -> sell ${c.tpSellPercent}% stack, rest trails`,
-    `trailing stop   : -${c.trailingStopPercent}% off peak (after target)`,
-    `stop loss       : -${c.stopLossPercent}%  |  breakeven arm: +${c.breakevenTriggerPercent}%`,
+    brain,
+    `stop loss       : -${c.stopLossPercent}% (ratchets up: +1% @+15, +20% @+40, +50% @+80, +100% @+120)`,
     `max hold        : ${c.maxHoldMinutes} min  |  monitor every ${c.monitorIntervalSec}s`,
     `filters         : liq>=${c.minPoolLiquiditySol} SOL, dev buy<=${c.maxDevBuySol} SOL, score>=${c.minScore}, sellable=${c.requireSellable}`,
     `sources         : pump.fun=${c.enablePumpfun} raydium=${c.enableRaydium} gmgn=${c.enableGmgn} rugcheck=${c.enableRugcheck}`

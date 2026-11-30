@@ -2,49 +2,13 @@ import { config } from '../config.mjs';
 import { log, fmtPct } from '../logger.mjs';
 import { store } from '../store.mjs';
 import { notify } from '../notify.mjs';
-import { quoteSell, tokenPriceInSol } from '../trade/quotes.mjs';
+import { decide, makePlan, describePlan, momentumOver } from './brain.mjs';
+import { tokenPriceInSol, getSolUsd } from '../trade/quotes.mjs';
 import { realSell } from '../trade/jupiter.mjs';
 import { paperSell } from '../trade/paper.mjs';
 import { loadWallet } from '../chain/solana.mjs';
 
-/**
- * Exit engine - pure evaluation + executor loop.
- *
- * Rules for each open position (price P, entry E, peak K):
- *  1. TARGET    : P >= E*(1+TP%)            -> sell TP_SELL_PERCENT% of stack ("minimum profit, back out")
- *                 arms trailing stop; if TP_SELL_PERCENT >= 100 -> full exit
- *  2. TRAILING  : armed && P <= K*(1-TRAIL%) -> sell everything left (moon ride is over)
- *  3. BREAKEVEN : P >= E*(1+BE_TRIGGER%)    -> raise stop-loss to entry+1%
- *  4. STOP LOSS : P <= stop                 -> full exit (limit the damage)
- *  5. TIME STOP : held > MAX_HOLD_MINUTES    -> exit at market
- */
-
-export function evaluate(p, priceSolPerRaw) {
-  const E = p.entryPriceSol;
-  const P = priceSolPerRaw;
-  const K = Math.max(p.peakPriceSol || E, P);
-  const changePct = (P / E - 1) * 100;
-  const actions = [];
-  const c = config;
-
-  const stop = p.stopPriceSol || E * (1 - c.stopLossPercent / 100);
-
-  // 1. take-profit (partial or full)
-  if (!p.tp1Done && P >= E * (1 + c.profitTargetPercent / 100)) {
-    if (c.tpSellPercent >= 100) actions.push({ type: 'full_exit', reason: 'take_profit' });
-    else actions.push({ type: 'partial_exit', pct: c.tpSellPercent, reason: 'take_profit_partial' });
-  }
-  // 2. trailing stop
-  if (p.trailingArmed && P <= K * (1 - c.trailingStopPercent / 100)) {
-    actions.push({ type: 'full_exit', reason: 'trailing_stop' });
-  }
-  // 3. breakeven protection
-  const beRaise = !p.breakevenArmed && P >= E * (1 + c.breakevenTriggerPercent / 100);
-  // 4. stop loss
-  if (P <= stop) actions.push({ type: 'full_exit', reason: 'stop_loss' });
-
-  return { actions, beRaise, peak: K, changePct };
-}
+const HISTORY_CAP = 150;
 
 async function sellTokens(p, tokensRaw) {
   if (config.paperMode || p.paper) {
@@ -57,31 +21,54 @@ async function sellTokens(p, tokensRaw) {
   return { ok: false, error: r.error, signature: r.signature };
 }
 
-export async function processPosition(p, priceInfo) {
-  const { priceSolPerRaw, solUsd } = priceInfo;
-  const ev = evaluate(p, priceSolPerRaw);
-  const pnlPctNow = ev.changePct;
-
-  if (ev.peak !== p.peakPriceSol) store.update(p.mint, { peakPriceSol: ev.peak });
-  if (ev.beRaise) {
-    store.update(p.mint, { breakevenArmed: true, stopPriceSol: p.entryPriceSol * 1.01 });
-    log.info(`[monitor] ${p.symbol || p.mint.slice(0, 6)} breakeven armed (${fmtPct(pnlPctNow)})`);
+/** Prepare brain state on a position (handles legacy positions resumed from disk). */
+function ensureBrainState(p) {
+  if (!p.plan) {
+    p.plan = makePlan({ momentum5mPct: 0, devBuySol: 0 });
+    p.tpDone = p.tpDone || [];
+    p.tpDefers = p.tpDefers || [];
+    p.history = p.history || [];
+    log.info(`[brain] migrated legacy position ${p.symbol || p.mint.slice(0, 6)} -> ${describePlan(p.plan)}`);
   }
+  p.tpDone = p.tpDone || [];
+  p.tpDefers = p.tpDefers || [];
+  p.history = p.history || [];
+}
 
-  for (const a of ev.actions) {
+export async function processPosition(p, priceInfo, now = Date.now()) {
+  const { priceSolPerRaw, solUsd } = priceInfo;
+  ensureBrainState(p);
+
+  // record tick history (the brain's memory)
+  p.history.push({ t: now, price: priceSolPerRaw });
+  while (p.history.length > HISTORY_CAP) p.history.shift();
+
+  const decision = decide(p, priceSolPerRaw, now);
+  const pnlPctNow = decision.profitPct;
+
+  if (decision.peak !== p.peakPriceSol) {
+    store.update(p.mint, { peakPriceSol: decision.peak, peakAt: now });
+    p.peakAt = now;
+  }
+  if (decision.stop !== (p.stopPriceSol || 0)) {
+    store.update(p.mint, { stopPriceSol: decision.stop });
+  }
+  for (const n of decision.notes) log.info(`[brain] ${p.symbol || p.mint.slice(0, 6)} ${n}`);
+
+  for (const a of decision.actions) {
     if (a.type === 'partial_exit') {
       const tokensToSell = (p.tokensRaw * a.pct) / 100;
       const r = await sellTokens(p, tokensToSell);
       if (r.ok) {
         const usd = (r.solOut || 0) * (solUsd || 0);
         store.registerPartialSell(p.mint, r.tokensSoldRaw, r.solOut, usd);
-        store.update(p.mint, { tp1Done: true, trailingArmed: true });
-        log.trade(`[TP] SOLD ${a.pct}% of ${p.symbol || p.mint.slice(0, 6)} for ${r.solOut.toFixed(4)} SOL (${fmtPct(pnlPctNow)}) - ${fmtPct(pnlPctNow)} secured`);
-        notify('TAKE PROFIT (partial)',
-          `${p.symbol || p.mint}\nsold ${a.pct}% @ ${fmtPct(pnlPctNow)}\nreceived ${r.solOut?.toFixed(4)} SOL\nremaining stack trailing to the moon`);
+        p.tpDone[a.stepIdx] = true;
+        store.update(p.mint, { tpDone: p.tpDone, tpDefers: p.tpDefers, history: p.history });
+        log.trade(`[CUT] +${a.pct}% of ${p.symbol || p.mint.slice(0, 6)} @ ${fmtPct(pnlPctNow)} -> ${r.solOut?.toFixed(4)} SOL banked (${a.reason}) @ ${new Date(now).toISOString()}`);
+        notify('PROFIT CUT (brain)', `${p.symbol || p.mint}\n${a.reason}: sold ${a.pct}% @ ${fmtPct(pnlPctNow)}\nbanked ${r.solOut?.toFixed(4)} SOL\nreason trail: remainder rides`);
         return { exit: false };
       }
-      log.error(`[monitor] partial sell failed: ${r.error}`);
+      log.error(`[brain] cut failed: ${r.error}`);
       return { exit: false };
     }
 
@@ -91,12 +78,12 @@ export async function processPosition(p, priceInfo) {
         const usd = (r.solOut || 0) * (solUsd || 0);
         store.registerPartialSell(p.mint, r.tokensSoldRaw, r.solOut, usd);
         const rec = store.closePosition(p.mint, a.reason, priceSolPerRaw);
-        log.trade(`[EXIT] ${p.symbol || p.mint.slice(0, 6)} ${a.reason} @ ${fmtPct(rec.pnlPct)} | PnL ${rec.pnlSol.toFixed(4)} SOL`);
+        log.trade(`[EXIT] ${p.symbol || p.mint.slice(0, 6)} ${a.reason} @ ${fmtPct(rec.pnlPct)} | PnL ${rec.pnlSol.toFixed(4)} SOL | ${a.detail || ''} @ ${new Date(now).toISOString()}`);
         notify('EXIT ' + a.reason.toUpperCase(),
-          `${p.symbol || p.mint}\nreason: ${a.reason}\nPnL: ${rec.pnlSol.toFixed(4)} SOL (${fmtPct(rec.pnlPct)})${r.signature ? '\ntx: ' + r.signature : ''}`);
+          `${p.symbol || p.mint}\nreason: ${a.reason}${a.detail ? '\n' + a.detail : ''}\nPnL: ${rec.pnlSol.toFixed(4)} SOL (${fmtPct(rec.pnlPct)})${r.signature ? '\ntx: ' + r.signature : ''}`);
         return { exit: true, rec };
       }
-      log.error(`[monitor] full sell failed (${a.reason}): ${r.error} - will retry next tick`);
+      log.error(`[brain] full sell failed (${a.reason}): ${r.error} - retry next tick`);
       return { exit: false, error: r.error };
     }
   }
@@ -110,7 +97,8 @@ export function startMonitor() {
   async function tick() {
     if (stopped) return;
     const positions = store.openPositions();
-    const solUsd = await import('../trade/quotes.mjs').then(m => m.getSolUsd());
+    const solUsd = await getSolUsd();
+    const now = Date.now();
 
     for (const p of positions) {
       try {
@@ -118,20 +106,16 @@ export function startMonitor() {
         if (!price || !price.priceSolPerRaw || price.priceSolPerRaw <= 0) {
           store.update(p.mint, { missCount: (p.missCount || 0) + 1 });
           if (p.missCount >= 6) {
-            // liquidity vanished - emergency exit at last known price
             const rec = store.closePosition(p.mint, 'liquidity_lost', p.peakPriceSol);
             if (rec) {
-              log.error(`[monitor] ${p.symbol || p.mint.slice(0, 6)} LIQUIDITY LOST - position closed at last price, PnL ${rec.pnlSol.toFixed(4)} SOL`);
-              notify('LIQUIDITY LOST', `${p.symbol || p.mint}\nprice data gone for 6 ticks\nPnL: ${rec.pnlSol.toFixed(4)} SOL`);
+              log.error(`[monitor] ${p.symbol || p.mint.slice(0, 6)} LIQUIDITY LOST - closed at last price, PnL ${rec.pnlSol.toFixed(4)} SOL`);
+              notify('LIQUIDITY LOST', `${p.symbol || p.mint}\nno price data 6 ticks\nPnL: ${rec.pnlSol.toFixed(4)} SOL`);
             }
-          } else {
-            log.warn(`[monitor] ${p.symbol || p.mint.slice(0, 6)} no price data (miss ${p.missCount})`);
           }
           continue;
         }
         store.update(p.mint, { missCount: 0 });
-        const pnlNow = (price.solOut / p.investedSol - 1) * 100;
-        await processPosition(p, { priceSolPerRaw: price.priceSolPerRaw, solUsd });
+        await processPosition(p, { priceSolPerRaw: price.priceSolPerRaw, solUsd }, now);
       } catch (e) {
         log.error(`[monitor] position ${p.mint.slice(0, 8)} error: ${e.message}`);
       }
@@ -140,6 +124,8 @@ export function startMonitor() {
     if (!stopped) setTimeout(tick, config.monitorIntervalSec * 1000);
   }
   tick();
-  log.ok(`[monitor] exit engine armed - TP +${config.profitTargetPercent}% (sell ${config.tpSellPercent}%), trail -${config.trailingStopPercent}%, SL -${config.stopLossPercent}%, max hold ${config.maxHoldMinutes}m`);
+  log.ok(config.brainMode
+    ? `[monitor] AI BRAIN armed - adaptive ladder, defer-cuts, ratchet locks, stall/flip/flash exits, momentum-adaptive trail`
+    : `[monitor] static exit engine armed - TP +${config.profitTargetPercent}%, trail -25%, SL -${config.stopLossPercent}%`);
   return { stop: () => { stopped = true; } };
 }

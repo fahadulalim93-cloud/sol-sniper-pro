@@ -7,11 +7,30 @@ import { quoteBuy, getSolUsd, tokenPriceInSol } from '../trade/quotes.mjs';
 import { realBuy } from '../trade/jupiter.mjs';
 import { paperBuy } from '../trade/paper.mjs';
 import { loadWallet } from '../chain/solana.mjs';
+import { makePlan, describePlan } from './brain.mjs';
+import { httpJson } from '../ratelimit.mjs';
 
 const recentMints = new Set();
 let busy = false;
 
 const QUOTE_WAIT_SEC = Number(process.env.QUOTE_WAIT_SEC || 45);
+
+/** Entry context for the brain: momentum right before the snipe (DexScreener 5m). */
+async function getEntryContext(mint) {
+  try {
+    const { ok, body } = await httpJson(`https://api.dexscreener.com/tokens/v1/solana/${mint}`, { method: 'GET' }, { retries: 0, timeoutMs: 8000 });
+    if (ok && Array.isArray(body) && body.length) {
+      const best = body.sort((a, b) => (((b.liquidity || {}).usd || 0) - ((a.liquidity || {}).usd || 0)))[0];
+      const ch = best.priceChange || {};
+      return {
+        momentum5mPct: Number(ch.m5 ?? ch.m15 ?? 0) || 0,
+        symbol: best.baseToken?.symbol || '',
+        dex: best.dexId || ''
+      };
+    }
+  } catch { /* fresh launches not indexed yet - fine */ }
+  return { momentum5mPct: 0, symbol: '', dex: '' };
+}
 
 /** Try to buy, retrying while the Jupiter route for a brand-new launch settles in. */
 async function buyWithRetry(mint, solAmount) {
@@ -69,6 +88,8 @@ export async function handleCandidate(cand) {
 
       const solUsd = await getSolUsd();
       const tokensRaw = Number(buyRes.tokensOutRaw);
+      const entryCtx = { momentum5mPct: 0, devBuySol: cand.devBuySol || 0 }; // fresh launches: no pre-history
+      const plan = makePlan(entryCtx);
       store.openPosition({
         paper: config.paperMode,
         mint: cand.mint,
@@ -79,13 +100,15 @@ export async function handleCandidate(cand) {
         investedSol: config.buyAmountSol,
         tokensRaw,
         decimals: verdict.signals.decimals ?? 6,
-        txBuy: buyRes.signature
+        txBuy: buyRes.signature,
+        plan
       });
-
+      const snipeTs = new Date().toISOString();
       const explorer = buyRes.signature ? `\nbuy tx: https://solscan.io/tx/${buyRes.signature}` : '';
-      log.trade(`[BUY] ${cand.symbol || shortMint(cand.mint)} (${config.buyAmountSol} SOL -> ${tokensRaw / 10 ** (verdict.signals.decimals ?? 6)} tokens) [${config.paperMode ? 'PAPER' : 'LIVE'}]`);
-      notify('BUY ' + (config.paperMode ? '(PAPER)' : '(LIVE)'),
-        `${cand.symbol || cand.mint}\nsource: ${cand.source}\namount: ${config.buyAmountSol} SOL (~$${(config.buyAmountSol * solUsd).toFixed(2)})\nscore: ${verdict.score}/100${explorer}`);
+      log.trade(`[SNIPE] ${snipeTs} | ${cand.symbol || shortMint(cand.mint)} | ${config.buyAmountSol} SOL -> ${(tokensRaw / 10 ** (verdict.signals.decimals ?? 6)).toFixed(2)} tokens @ ${(buyRes.entryPriceSolPerRaw * 1e9).toExponential(4)} SOL/1e9raw [${config.paperMode ? 'PAPER' : 'LIVE'}]`);
+      log.info(`[brain] ${describePlan(plan)}`);
+      notify('SNIPE ' + (config.paperMode ? '(PAPER)' : '(LIVE)'),
+        `${cand.symbol || cand.mint}\ntime: ${snipeTs}\nsource: ${cand.source}\namount: ${config.buyAmountSol} SOL (~$${(config.buyAmountSol * solUsd).toFixed(2)})\nscore: ${verdict.score}/100\nplan: ${plan.mode}${explorer}`);
     } finally {
       busy = false;
     }
@@ -99,8 +122,8 @@ export async function manualSnipe(mint, solAmountOverride) {
   const amount = solAmountOverride || config.buyAmountSol;
   if (store.state.positions[mint]) { log.warn('[manual] already in position'); return; }
   const solUsd = await getSolUsd();
-  const priceInfo = await tokenPriceInSol(mint, BigInt(Math.floor(amount * 1e6)));
-  const verdict = await scoreToken({ source: 'manual', mint, symbol: '', name: '', devBuySol: 0, liquiditySol: 0 });
+  const entryCtx = await getEntryContext(mint);
+  const verdict = await scoreToken({ source: 'manual', mint, symbol: entryCtx.symbol, name: '', devBuySol: 0, liquiditySol: 0 });
   log.info(`[manual] score ${verdict.score}/100 (${verdict.reasons.join('; ')})`);
 
   const buyRes = config.paperMode
@@ -108,19 +131,23 @@ export async function manualSnipe(mint, solAmountOverride) {
     : await realBuy(mint, amount, loadWallet());
   if (!buyRes.ok) { log.error(`[manual] buy failed: ${buyRes.error}`); return; }
 
+  const plan = makePlan({ momentum5mPct: entryCtx.momentum5mPct, devBuySol: 0 });
   store.openPosition({
     paper: config.paperMode,
     mint,
-    symbol: '',
+    symbol: entryCtx.symbol,
     name: '',
     source: 'manual',
     entryPriceSol: buyRes.entryPriceSolPerRaw,
     investedSol: amount,
     tokensRaw: Number(buyRes.tokensOutRaw),
     decimals: verdict.signals.decimals ?? 6,
-    txBuy: buyRes.signature
+    txBuy: buyRes.signature,
+    plan
   });
-  log.trade(`[BUY/MANUAL] ${shortMint(mint)} ${amount} SOL [${config.paperMode ? 'PAPER' : 'LIVE'}]`);
-  notify('BUY MANUAL ' + (config.paperMode ? '(PAPER)' : '(LIVE)'),
-    `${mint}\namount: ${amount} SOL (~$${(amount * solUsd).toFixed(2)})\nscore: ${verdict.score}/100`);
+  const snipeTs = new Date().toISOString();
+  log.trade(`[SNIPE] ${snipeTs} | ${entryCtx.symbol || shortMint(mint)} | ${amount} SOL -> ${(Number(buyRes.tokensOutRaw) / 10 ** (verdict.signals.decimals ?? 6)).toFixed(2)} tokens | entry momentum(5m) ${entryCtx.momentum5mPct.toFixed(1)}% [${config.paperMode ? 'PAPER' : 'LIVE'}]`);
+  log.info(`[brain] ${describePlan(plan)}`);
+  notify('SNIPE MANUAL ' + (config.paperMode ? '(PAPER)' : '(LIVE)'),
+    `${entryCtx.symbol || mint}\ntime: ${snipeTs}\namount: ${amount} SOL (~$${(amount * solUsd).toFixed(2)})\nscore: ${verdict.score}/100\nplan: ${plan.mode}`);
 }

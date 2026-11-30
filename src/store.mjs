@@ -46,24 +46,29 @@ export const store = {
   positionCount() { return Object.keys(state.positions).length; },
 
   openPosition(p) {
+    const now = Date.now();
     state.positions[p.mint] = {
       paper: !!p.paper,
       mint: p.mint,
       symbol: p.symbol || '',
       name: p.name || '',
       source: p.source || 'manual',
-      enteredAt: Date.now(),
+      snipeTime: now,
+      enteredAt: now,
       entryPriceSol: p.entryPriceSol,      // SOL per 1 token (raw units scaled)
       entrySolUsd: p.entrySolUsd || null,
       investedSol: p.investedSol,
       tokensRaw: p.tokensRaw,               // remaining tokens (raw units, decimals-aware)
       decimals: p.decimals,
       peakPriceSol: p.entryPriceSol,
+      peakAt: now,
       realizedSol: 0,
       realizedUsd: 0,
-      tp1Done: false,
-      trailingArmed: false,
-      breakevenArmed: false,
+      // brain state
+      plan: p.plan || null,
+      history: [],
+      tpDone: [],
+      tpDefers: [],
       stopPriceSol: p.entryPriceSol * (1 - config.stopLossPercent / 100),
       missCount: 0,
       txBuy: p.txBuy || null,
